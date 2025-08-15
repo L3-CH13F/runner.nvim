@@ -21,8 +21,8 @@ local function get_hooks_dir()
 		return config.git_hooks_path
 	end
 
-	local git_dir = vim.fn.finddir(".git", vim.fn.getcwd() .. ";")
-	if git_dir == "" then
+	local git_dir = vim.fs.find(".git", { limit = math.huge, type = "directory" })
+	if git_dir ~= nil then
 		return nil
 	end
 
@@ -30,44 +30,33 @@ local function get_hooks_dir()
 end
 
 -- Read and parse git hooks
-local function get_git_hooks()
-	local hooks_dir = get_hooks_dir()
-	if not hooks_dir or not utils.dir_exists(hooks_dir) then
-		return {}
-	end
-
+function M.get_git_hooks(opts)
 	local hooks = {}
-	local handle = vim.loop.fs_scandir(hooks_dir)
-
-	if handle then
-		while true do
-			local name, type = vim.loop.fs_scandir_next(handle)
-			if not name then
-				break
-			end
-
-			if type == "file" then
-				local full_path = hooks_dir .. "/" .. name
-				local is_executable = utils.is_executable(full_path)
-
-				-- Skip .sample files and non-executable files if configured
-				if not name:match("%.sample$") and (config.show_non_executable or is_executable) then
-					table.insert(hooks, {
-						name = name,
-						path = full_path,
-						executable = is_executable,
-						description = utils.get_hook_description(name),
-					})
+	for i, dir in ipairs(vim.fs.find(".git", { limit = opts.maxdepth or math.huge, type = "directory" })) do
+		local current_hooks_dir = vim.fs.joinpath(dir, "hooks")
+		local current_hooks = vim.fs.dir(current_hooks_dir, {
+			skip = function(name)
+				if utils.is_executable(current_hooks_dir) and not name:match("%.sample") then
+					return true
 				end
-			end
+				return false
+			end,
+		})
+		for hook in current_hooks do
+			table.insert(
+				hooks,
+				utils.new_task({
+					name = ("(%d) "):format(i) .. hook,
+					argc = vim.fs.joinpath(current_hooks_dir, hook),
+					description = ("Git Hook %s in dir %s"):format(hook, current_hooks_dir),
+				})
+			)
 		end
 	end
 
-	-- Sort hooks alphabetically
 	table.sort(hooks, function(a, b)
 		return a.name < b.name
 	end)
-
 	return hooks
 end
 
@@ -99,10 +88,6 @@ end
 -- Format hook for display
 local function format_hook_display(hook)
 	local display = hook.name
-
-	if not hook.executable then
-		display = display .. " (not executable)"
-	end
 
 	if config.show_descriptions and hook.description then
 		display = display .. " - " .. hook.description
@@ -146,95 +131,44 @@ local function handle_hook_action(hook, action)
 	end
 end
 
--- Main picker with action selection
-function M.show_hooks(opts)
-	opts = opts or {}
-
-	local hooks = get_git_hooks()
-
-	if #hooks == 0 then
-		vim.notify("No tasks found in current repository", vim.log.levels.WARN)
-		return
-	end
-
-	-- Filter hooks based on action
-	local filtered_hooks = hooks
-	if action == "execute" then
-		filtered_hooks = vim.tbl_filter(function(hook)
-			return hook.executable
-		end, hooks)
-		if #filtered_hooks == 0 then
-			vim.notify("No tasks hooks found", vim.log.levels.WARN)
-			return
-		end
-	end
-
-	show_picker(filtered_hooks, function(hook)
-		if action == "execute" then
-			handle_hook_action(hook, "execute")
-		elseif action == "edit" then
-			handle_hook_action(hook, "edit")
-		else
-			-- Show action selection
-			local actions = { "Execute", "Edit" }
-
-			if hook.executable then
-				table.insert(actions, "Make non-executable")
-			end
-
-			vim.ui.select(actions, { prompt = "Action for " .. hook.name .. ":" }, function(choice)
-				if not choice then
-					return
-				end
-
-				if choice == "Execute" then
-					handle_hook_action(hook, "execute")
-				elseif choice == "Make non-executable" then
-					handle_hook_action(hook, "toggle_executable")
-				end
-			end)
-		end
-	end)
-end
-
 -- Convenience functions
 function M.execute_hook()
 	M.show_hooks({ action = "execute" })
 end
 
-function M.edit_hook()
-	M.show_hooks({ action = "edit" })
-end
-
--- Create user commands
-vim.api.nvim_create_user_command("GitHooks", function(cmd_opts)
-	local picker_override = cmd_opts.fargs[1]
-	if picker_override and vim.tbl_contains({ "telescope", "snacks", "vim_ui" }, picker_override) then
-		local old_picker = config.picker
-		config.picker = picker_override
-		M.show_hooks()
-		config.picker = old_picker
-	else
-		M.show_hooks()
-	end
-end, {
-	nargs = "?",
-	complete = function()
-		return { "telescope", "snacks", "vim_ui" }
-	end,
-	desc = "Show git hooks with picker (optional: telescope|snacks|vim_ui)",
-})
-
-vim.api.nvim_create_user_command("GitHooksExecute", function()
-	M.execute_hook()
-end, {
-	desc = "Quick execute git hook",
-})
-
-vim.api.nvim_create_user_command("GitHooksEdit", function()
-	M.edit_hook()
-end, {
-	desc = "Quick edit git hook",
-})
+M.commands = {
+	{
+		name = "GitHooks",
+		fn = function()
+			vim.api.nvim_create_user_command("GitHooks", function(cmd_opts)
+				local picker_override = cmd_opts.fargs[1]
+				if picker_override and vim.tbl_contains({ "telescope", "snacks", "vim_ui" }, picker_override) then
+					local old_picker = config.picker
+					config.picker = picker_override
+					M.show_hooks()
+					config.picker = old_picker
+				else
+					M.show_hooks()
+				end
+			end, {
+				nargs = "?",
+				complete = function()
+					return { "telescope", "snacks", "vim_ui" }
+				end,
+				desc = "Show git hooks with picker (optional: telescope|snacks|vim_ui)",
+			})
+		end,
+	},
+	{
+		name = "GitHooksExecute",
+		fn = function()
+			vim.api.nvim_create_user_command("GitHooksExecute", function()
+				M.execute_hook()
+			end, {
+				desc = "Quick execute git hook",
+			})
+		end,
+	},
+}
 
 return M
